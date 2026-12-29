@@ -50,15 +50,38 @@ jobs:
 
       # Trusted Publishing: the policy on nuget.org names this repository and this file, so renaming release.yml means
       # updating the policy too. The key it returns lasts an hour, so ask for it right before the push.
+      # These are the two requests NuGet/login makes. The organization only allows GitHub's actions and its own.
       - name: Log in to NuGet
         id: nuget
-        uses: NuGet/login@v1
-        with:
-          user: PhoenixCompany
+        shell: bash
+        env:
+          NUGET_USER: PhoenixCompany
+        run: |
+          id_token=$(curl -sS --fail-with-body --max-time 30 --retry 3 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fwww.nuget.org" | jq -er .value) || {
+            echo "::error::GitHub did not issue an identity token for this run."
+            exit 1
+          }
+          echo "::add-mask::$id_token"
+
+          response=$(curl -sS --fail-with-body --max-time 30 https://www.nuget.org/api/v2/token \
+            -H "Authorization: Bearer $id_token" \
+            -H "Content-Type: application/json" \
+            -d "{\"username\":\"$NUGET_USER\",\"tokenType\":\"ApiKey\"}") || {
+            echo "::error::nuget.org refused the login: $response"
+            exit 1
+          }
+          api_key=$(jq -er .apiKey <<< "$response") || {
+            echo "::error::nuget.org returned no API key."
+            exit 1
+          }
+          echo "::add-mask::$api_key"
+          echo "api_key=$api_key" >> "$GITHUB_OUTPUT"
 
       - name: Publish to NuGet
         env:
-          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget.outputs.api_key }}
         run: |
           dotnet nuget push "artifacts/*.nupkg" --api-key "$NUGET_API_KEY" --source "https://api.nuget.org/v3/index.json" --skip-duplicate
           dotnet nuget push "artifacts/*.snupkg" --api-key "$NUGET_API_KEY" --source "https://api.nuget.org/v3/index.json" --skip-duplicate
