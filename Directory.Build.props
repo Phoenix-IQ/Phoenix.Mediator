@@ -18,6 +18,13 @@
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
 
+    <!-- The release passes the tag as Version, which names the package and stamps the DLLs' file and product versions.
+         The assembly version stays fixed: CI packs without a version number, so once a release carried a higher one,
+         package validation would fail there with CP0003 (assembly version lower than the baseline's). The file version
+         would otherwise copy it, and holds only numbers, so a suffix such as -rc.1 is left off. -->
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion Condition="'$(Version)' != ''">$(Version.Split('-')[0])</FileVersion>
+
     <!-- Deterministic builds + SourceLink. SourceLink ships inside the .NET SDK, so no package reference is needed. -->
     <Deterministic>true</Deterministic>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
@@ -37,7 +44,7 @@
          naming the version about to be tagged fails with NU1102. Move it to each new release after publishing it, and
          delete the suppressions that only applied to the old baseline (pack reports them as unnecessary). -->
     <EnablePackageValidation>true</EnablePackageValidation>
-    <PackageValidationBaselineVersion>3.0.1</PackageValidationBaselineVersion>
+    <PackageValidationBaselineVersion>4.0.0</PackageValidationBaselineVersion>
   </PropertyGroup>
 
   <ItemGroup Condition="!$(MSBuildProjectName.EndsWith('.Tests'))">

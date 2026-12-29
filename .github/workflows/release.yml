@@ -46,7 +46,7 @@ jobs:
           -c Release
           -o artifacts
           /p:ContinuousIntegrationBuild=true
-          /p:PackageVersion=${{ steps.version.outputs.version }}
+          /p:Version=${{ steps.version.outputs.version }}
 
       # Trusted Publishing: the policy on nuget.org names this repository and this file, so renaming release.yml means
       # updating the policy too. The key it returns lasts an hour, so ask for it right before the push.
@@ -79,6 +79,8 @@ jobs:
           echo "::add-mask::$api_key"
           echo "api_key=$api_key" >> "$GITHUB_OUTPUT"
 
+      # The first push sends each package's symbols too, but not when the package is already there. The second push covers
+      # that: a release re-run after a package went up and its symbols did not.
       - name: Publish to NuGet
         env:
           NUGET_API_KEY: ${{ steps.nuget.outputs.api_key }}
