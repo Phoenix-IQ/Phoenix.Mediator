@@ -38,8 +38,11 @@ jobs:
       - name: Restore
         run: dotnet restore Phoenix.Mediator.slnx
 
-      # No test step: releasing should not pay for a second test run. Tests run on pull requests (ci.yml),
-      # so run `dotnet test Phoenix.Mediator.slnx -c Release` locally before tagging.
+      # CI only runs on pull requests, so a commit pushed straight to master is first tested here. A failure stops the
+      # release before anything is published.
+      - name: Test
+        run: dotnet test Phoenix.Mediator.slnx -c Release --no-restore
+
       - name: Pack
         run: >
           dotnet pack Phoenix.Mediator.slnx

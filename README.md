@@ -684,6 +684,11 @@ Notes:
 
 ## Upgrading
 
+### 4.0.1
+
+- **The DLLs carry the release version.** Their file and product versions said `1.0.0` before. No API or behavior
+  changed.
+
 ### 4.0.0
 
 - **.NET 8 and .NET 9 are no longer supported.** Both reached end of support on 2026-11-10, so the packages now target
