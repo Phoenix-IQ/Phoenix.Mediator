@@ -18,10 +18,8 @@ namespace Phoenix.Mediator.Web.Middlewares;
 /// <see cref="ExceptionHandlingOptions"/>.
 /// <para>
 /// This is Phoenix's own middleware rather than ASP.NET Core's <c>UseExceptionHandler()</c> with an
-/// <c>IExceptionHandler</c>, deliberately. On .NET 8 the framework middleware logs every exception at Error, stack
-/// trace included, before any handler runs, so every 404 and failed validation would land in the error log. And with
-/// the usual <c>UseRequestTimeouts()</c> before it, it answers a request timeout with 499 instead of the 504 the
-/// timeout middleware writes.
+/// <c>IExceptionHandler</c>, deliberately: with the usual <c>UseRequestTimeouts()</c> before it, the framework's
+/// answers a request timeout with 499 instead of the 504 the timeout middleware writes.
 /// </para>
 /// </summary>
 public sealed class ExceptionHandlingMiddleware
@@ -42,11 +40,6 @@ public sealed class ExceptionHandlingMiddleware
     private readonly IReadOnlyList<string> defaultLanguageCandidates;
 
     /// <summary>Creates the middleware with the app's <see cref="ExceptionHandlingOptions"/>, read once.</summary>
-    /// <remarks>
-    /// Declared before the three-argument constructor on purpose. ASP.NET Core 8's <c>UseMiddleware</c> takes the first
-    /// declared constructor it can satisfy and ignores <see cref="ActivatorUtilitiesConstructorAttribute"/> (.NET 10
-    /// honors it), so with the order swapped every configured mapping was silently dropped on .NET 8.
-    /// </remarks>
     [ActivatorUtilitiesConstructor]
     public ExceptionHandlingMiddleware(
         RequestDelegate next,

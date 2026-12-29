@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Matching;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -244,19 +245,27 @@ public static class EndpointsExtensions
         handler.Produces<ErrorsResponse>(statusCode: 500, contentType: "application/json");
 
         // The success response, inferred from the IRequest/IRequest<TResponse> parameter on the delegate.
-        if (InferSuccessResponse(endpointHandler, emptyResponseStatusCode) is not { } success)
-            return handler;
+        if (InferSuccessResponse(endpointHandler, emptyResponseStatusCode) is { } success)
+            handler.AddSuccessResponse(success.StatusCode, success.Type);
 
-        if (success.Type is null)
-            handler.Produces(success.StatusCode);
+#if NET11_0_OR_GREATER
+        handler.DocumentUnionsByTheirSuccessCases();
+#endif
+        return handler.LetTheAppReplaceDefaultResponses();
+    }
+
+    private static void AddSuccessResponse(this RouteHandlerBuilder handler, int statusCode, Type? type)
+    {
+        if (type is null)
+            handler.Produces(statusCode);
         else
-            handler.Produces(success.StatusCode, success.Type);
+            handler.Produces(statusCode, type);
 
         // Minimal APIs infer a 200 response of their own from the delegate's return type (Task<SingleResponse<T>>,
         // Task<object?>). It precedes the one declared above, which a convention adds, so when ours is a 200 it is the
         // last one. The inferred one goes when ours is not a 200, when it has no schema, or when it repeats our type.
         // It stays only for a different type: the delegate's value is what the mapping writes.
-        var declaresOk = success.StatusCode == StatusCodes.Status200OK;
+        var declaresOk = statusCode == StatusCodes.Status200OK;
         handler.Add(endpointBuilder =>
         {
             var responses200 = endpointBuilder.Metadata
@@ -271,7 +280,71 @@ public static class EndpointsExtensions
                     endpointBuilder.Metadata.Remove(inferred);
             }
         });
+    }
+
+#if NET11_0_OR_GREATER
+    /// <summary>
+    /// Leaves the cases that bring their own status, an <see cref="ErrorResponse"/> for one, out of the <c>200</c> of a
+    /// C# union: a <c>200</c> never carries them. It covers the response declared for the request and the one ASP.NET Core
+    /// infers from the delegate's return type. Several remaining cases are documented as <c>anyOf</c>.
+    /// </summary>
+    private static void DocumentUnionsByTheirSuccessCases(this RouteHandlerBuilder handler)
+    {
+        handler.Add(static endpoint =>
+        {
+            var metadata = endpoint.Metadata;
+            for (var i = metadata.Count - 1; i >= 0; i--)
+            {
+                if (metadata[i] is not IProducesResponseTypeMetadata { StatusCode: StatusCodes.Status200OK, Type: { } type } response
+                    || !UnionResults.TryLeaveOutCasesWithTheirOwnStatus(type, out var successTypes))
+                    continue;
+
+                var contentTypes = response.ContentTypes.ToArray();
+                metadata.RemoveAt(i);
+                foreach (var successType in successTypes.Reverse())
+                    metadata.Insert(i, new ProducesResponseTypeMetadata(StatusCodes.Status200OK, successType, contentTypes));
+            }
+        });
+    }
+#endif
+
+    /// <summary>
+    /// Makes the responses documented so far defaults: a status the app declares itself, with <c>.Produces&lt;T&gt;()</c>
+    /// after the helper, replaces them. Up to .NET 10 OpenAPI documents kept only the last response declared for a status,
+    /// so that happened by itself. .NET 11 keeps them all, and would describe the app's type and the helper's as
+    /// <c>anyOf</c>. Several responses the app declares for one status are all kept.
+    /// </summary>
+    private static RouteHandlerBuilder LetTheAppReplaceDefaultResponses(this RouteHandlerBuilder handler)
+    {
+        // Conventions run in the order they are added, so the marker separates what is documented here from what the app
+        // adds later. A finally convention runs after all of them.
+        handler.Add(static endpoint => endpoint.Metadata.Add(DefaultResponsesMarker.Instance));
+        handler.Finally(static endpoint =>
+        {
+            var metadata = endpoint.Metadata;
+            var marker = metadata.IndexOf(DefaultResponsesMarker.Instance);
+            if (marker < 0)
+                return;
+
+            var declaredByApp = metadata.Skip(marker)
+                .OfType<IProducesResponseTypeMetadata>()
+                .Select(static response => response.StatusCode)
+                .ToHashSet();
+
+            metadata.RemoveAt(marker);
+            for (var i = marker - 1; i >= 0; i--)
+            {
+                if (metadata[i] is IProducesResponseTypeMetadata response && declaredByApp.Contains(response.StatusCode))
+                    metadata.RemoveAt(i);
+            }
+        });
+
         return handler;
+    }
+
+    private sealed class DefaultResponsesMarker
+    {
+        public static readonly DefaultResponsesMarker Instance = new();
     }
 
     /// <summary>
@@ -279,7 +352,7 @@ public static class EndpointsExtensions
     /// and answer with the responses its OpenAPI metadata describes: no result (a void request, or a handler returning
     /// <see langword="null"/>) is the configured empty status, an <see cref="ErrorResponse"/> is its status with the error
     /// body, and anything else is 200 with a JSON body, as <see cref="AutoResponseMappingExtensions.ToApiResult(object?, EmptyResponseStatusCode)"/>
-    /// maps them. A delegate that returns an <see cref="IResult"/> itself is left alone, and no result never replaces an
+    /// maps them. On .NET 11 a C# union is mapped as the case it holds. A delegate that returns an <see cref="IResult"/> itself is left alone, and no result never replaces an
     /// error status already on the response.
     /// </summary>
     private static void MapResultToApiResult(this RouteHandlerBuilder handler, Delegate endpointHandler, EmptyResponseStatusCode emptyResponseStatusCode)
@@ -308,7 +381,8 @@ public static class EndpointsExtensions
 
     private static bool HasNoSchema(Type? type)
     {
-        return type is null || type == typeof(void) || typeof(IResult).IsAssignableFrom(type);
+        // object is what a delegate returning Task<object?> gives: "anything", which describes nothing.
+        return type is null || type == typeof(void) || type == typeof(object) || typeof(IResult).IsAssignableFrom(type);
     }
 
     private static bool ReturnsHttpResult(Type returnType)
@@ -398,6 +472,24 @@ public static class EndpointsExtensions
         return builder.MapPatch(pattern, handler)
             .AddResponses(builder.ServiceProvider, handler);
     }
+
+    // --------------------
+    // QUERY
+    // --------------------
+    /// <summary>
+    /// Maps an endpoint for the HTTP <c>QUERY</c> method: a read, like <c>GET</c>, whose filter is too large or too nested
+    /// for the query string and comes in the body instead.
+    /// </summary>
+    /// <remarks>
+    /// OpenAPI has <c>QUERY</c> from version 3.2, which ASP.NET Core writes from .NET 11. On .NET 10 the endpoint works,
+    /// but is left out of the OpenAPI document.
+    /// </remarks>
+    public static RouteHandlerBuilder Query(this IEndpointRouteBuilder builder, string pattern, Delegate handler)
+    {
+        return builder.MapMethods(pattern, [HttpMethods.Query], handler)
+            .AddResponses(builder.ServiceProvider, handler);
+    }
+
     // --------------------
     // POST MULTIPART
     // --------------------
@@ -409,7 +501,9 @@ public static class EndpointsExtensions
     /// <para>
     /// <b>Antiforgery.</b> ASP.NET Core requires an antiforgery token for any endpoint whose delegate binds
     /// form data (<c>IFormFile</c>, <c>IFormFileCollection</c>, <c>IFormCollection</c>, <c>[FromForm]</c>).
-    /// That needs <c>services.AddAntiforgery()</c> <b>and</b> <c>app.UseAntiforgery()</c>, plus clients sending
+    /// On .NET 11, <c>WebApplicationBuilder</c> covers that by itself unless the <c>DisableCsrfProtection</c> setting
+    /// is on: it rejects cross-origin browser requests by their headers, and needs no token. Before .NET 11, or to
+    /// use tokens, that needs <c>services.AddAntiforgery()</c> <b>and</b> <c>app.UseAntiforgery()</c>, plus clients sending
     /// the token (<c>RequestVerificationToken</c> header or <c>__RequestVerificationToken</c> form field) with
     /// the antiforgery cookie. Registering the services without the middleware is not enough. APIs authenticated
     /// with bearer tokens rather than cookies should pass <paramref name="disableAntiforgery"/> as
@@ -479,11 +573,11 @@ public static class EndpointsExtensions
     /// <summary>
     /// ASP.NET Core requires an antiforgery token for endpoints that bind form data. Without the antiforgery
     /// services, such a request fails at runtime with a 500 whose cause is only visible in the log, so say so
-    /// while the routes are being built.
+    /// while the routes are being built. On .NET 11 the built-in CSRF protection satisfies the requirement too.
     /// </summary>
     private static void WarnIfAntiforgeryIsUnavailable(IServiceProvider services, string pattern, Delegate handler)
     {
-        if (!BindsFormData(handler) || IsAntiforgeryRegistered(services))
+        if (!BindsFormData(handler) || IsAntiforgeryRegistered(services) || HasBuiltInCsrfProtection(services))
             return;
 
         services.GetService<ILoggerFactory>()
@@ -510,5 +604,19 @@ public static class EndpointsExtensions
         return services.GetService<IServiceProviderIsService>() is { } isService
             ? isService.IsService(typeof(IAntiforgery))
             : services.GetService<IAntiforgery>() is not null;
+    }
+
+    private static bool HasBuiltInCsrfProtection(IServiceProvider services)
+    {
+#if NET11_0_OR_GREATER
+        // The conditions WebApplicationBuilder adds its CSRF middleware on, IServiceProviderIsService included.
+        if (services.GetService<IServiceProviderIsService>()?.IsService(typeof(ICsrfProtection)) is not true)
+            return false;
+
+        var disabled = services.GetService<IConfiguration>()?["DisableCsrfProtection"];
+        return disabled != "1" && !string.Equals(disabled, "true", StringComparison.OrdinalIgnoreCase);
+#else
+        return false;
+#endif
     }
 }

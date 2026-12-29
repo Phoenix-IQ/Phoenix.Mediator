@@ -1,8 +1,11 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Metadata;
+using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Phoenix.Mediator.Abstractions;
 using Phoenix.Mediator.Mediator;
@@ -16,7 +19,7 @@ using FromServicesAttribute = Microsoft.AspNetCore.Mvc.FromServicesAttribute;
 namespace Phoenix.Mediator.Tests;
 
 /// <summary>
-/// The <c>Get</c>/<c>Post</c>/<c>Put</c>/<c>Delete</c>/<c>Patch</c> helpers exist so every endpoint gets the
+/// The <c>Get</c>/<c>Post</c>/<c>Put</c>/<c>Delete</c>/<c>Patch</c>/<c>Query</c> helpers exist so every endpoint gets the
 /// same OpenAPI responses without anyone repeating them: the four error responses, plus a success response
 /// inferred from the mediator request the delegate takes. Everything these assert is what a published
 /// OpenAPI document ends up saying, so a regression here misleads every client generated from it.
@@ -34,6 +37,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_MapTheirOwnHttpMethodAndPattern_OnTheApplication(string httpMethod)
     {
         await using var app = CreateApp();
@@ -55,6 +59,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_MapTheirOwnHttpMethodAndPattern_OnARouteGroup(string httpMethod)
     {
         await using var app = CreateApp();
@@ -76,6 +81,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_ReturnABuilderThatKeepsChaining(string httpMethod)
     {
         await using var app = CreateApp();
@@ -104,6 +110,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_AlwaysDeclareUnauthorizedAndForbidden(string httpMethod)
     {
         await using var app = CreateApp();
@@ -125,6 +132,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_DeclareErrorsResponseAsJsonForBadRequestAndServerError(string httpMethod)
     {
         await using var app = CreateApp();
@@ -147,6 +155,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_InferOkWithTheResponseType_FromAnIRequestOfTResponseParameter(string httpMethod)
     {
         await using var app = CreateApp();
@@ -259,6 +268,7 @@ public sealed class VerbEndpointTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task VerbHelpers_InferNoContent_FromAnIRequestParameter(string httpMethod)
     {
         await using var app = CreateApp();
@@ -514,6 +524,93 @@ public sealed class VerbEndpointTests
         Assert.Contains(StatusCodes.Status204NoContent, statusCodes);
     }
 
+    // object says "anything", so next to the declared type it only turns the .NET 11 schema into an anyOf that
+    // a client generator can't use.
+    [Fact]
+    public async Task AddResponses_RemovesTheInferredOk_WhenTheDelegateReturnsObject()
+    {
+        await using var app = CreateApp();
+
+        app.Post("verb-removal/object", ([AsParameters] VerbClassRequest request) => Task.FromResult<object?>(null));
+
+        var ok = Assert.Single(
+            ResponsesOf(app.Endpoint("verb-removal/object")),
+            static metadata => metadata.StatusCode == StatusCodes.Status200OK);
+        Assert.Equal(typeof(VerbPayload), ok.Type);
+    }
+
+    // ------------------------------------------------------------------
+    // The app's own responses replace the defaults
+    // ------------------------------------------------------------------
+
+    // ASP.NET Core up to .NET 10 documents only the last response declared for a status; .NET 11 documents all of
+    // them. The helper's responses are defaults, so on both the app's own has to be the only one left.
+    [Theory]
+    [InlineData(StatusCodes.Status200OK)]
+    [InlineData(StatusCodes.Status400BadRequest)]
+    [InlineData(StatusCodes.Status401Unauthorized)]
+    [InlineData(StatusCodes.Status500InternalServerError)]
+    public async Task AddResponses_AResponseTheCallerDeclares_ReplacesTheDefaultForThatStatusOnly(int statusCode)
+    {
+        await using var app = CreateApp();
+
+        app.Post("verb-defaults/untouched", ([AsParameters] VerbClassRequest request) => new VerbPayload("done"));
+        app.Post("verb-defaults/replaced", ([AsParameters] VerbClassRequest request) => new VerbPayload("done"))
+            .Produces<VerbOtherPayload>(statusCode);
+
+        var defaults = ResponsesOf(app.Endpoint("verb-defaults/untouched"));
+        var responses = ResponsesOf(app.Endpoint("verb-defaults/replaced"));
+
+        Assert.Equal(typeof(VerbOtherPayload), Assert.Single(responses, metadata => metadata.StatusCode == statusCode).Type);
+        Assert.Equal(
+            defaults.Where(metadata => metadata.StatusCode != statusCode).Select(static metadata => (metadata.StatusCode, metadata.Type)),
+            responses.Where(metadata => metadata.StatusCode != statusCode).Select(static metadata => (metadata.StatusCode, metadata.Type)));
+    }
+
+    // Describing one status with several bodies is what .NET 11 added, so what the app declares is all kept.
+    [Fact]
+    public async Task AddResponses_KeepsEveryResponseTheCallerDeclaresForOneStatus()
+    {
+        await using var app = CreateApp();
+
+        app.Post("verb-defaults/several", ([AsParameters] VerbClassRequest request) => Results.Ok())
+            .Produces<VerbPayload>(StatusCodes.Status200OK)
+            .Produces<VerbOtherPayload>(StatusCodes.Status200OK, "text/xml");
+
+        var types = ResponsesOf(app.Endpoint("verb-defaults/several"))
+            .Where(static metadata => metadata.StatusCode == StatusCodes.Status200OK)
+            .Select(static metadata => metadata.Type);
+
+        Assert.Equal([typeof(VerbPayload), typeof(VerbOtherPayload)], types);
+    }
+
+    // The same thing where it is read: ApiExplorer, which both Microsoft.AspNetCore.OpenApi and Swashbuckle build
+    // their documents from. Mapped in a group, as endpoint groups are, because the group adds conventions of its own.
+    [Fact]
+    public async Task AddResponses_ApiExplorerDescribesOneResponsePerStatus()
+    {
+        var builder = TestApps.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthorization();
+        builder.Services.AddMediator();
+        builder.Services.AddEndpointsApiExplorer();
+        await using var app = builder.Build();
+
+        app.MapGroup("verb-explorer").Post("item", ([AsParameters] VerbClassRequest request) => Task.FromResult<object?>(null))
+            .Produces<VerbOtherPayload>(StatusCodes.Status400BadRequest);
+        await app.StartAsync();
+
+        var responses = app.Services.GetRequiredService<IApiDescriptionGroupCollectionProvider>()
+            .ApiDescriptionGroups.Items.SelectMany(static group => group.Items)
+            .Single(static description => description.RelativePath == "verb-explorer/item")
+            .SupportedResponseTypes;
+
+        Assert.Equal([200, 400, 401, 403, 500], responses.Select(static response => response.StatusCode).Order());
+        Assert.Equal(typeof(VerbPayload), responses.Single(static response => response.StatusCode == 200).Type);
+        Assert.Equal(typeof(VerbOtherPayload), responses.Single(static response => response.StatusCode == 400).Type);
+        Assert.Equal(typeof(ErrorsResponse), responses.Single(static response => response.StatusCode == 500).Type);
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
@@ -564,6 +661,7 @@ public sealed class VerbEndpointTests
             "PUT" => builder.Put(pattern, handler),
             "DELETE" => builder.Delete(pattern, handler),
             "PATCH" => builder.Patch(pattern, handler),
+            "QUERY" => builder.Query(pattern, handler),
             _ => throw new ArgumentOutOfRangeException(nameof(httpMethod), httpMethod, "Unsupported verb.")
         };
     }

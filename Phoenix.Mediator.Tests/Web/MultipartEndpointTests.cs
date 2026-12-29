@@ -456,6 +456,8 @@ public sealed class MultipartEndpointTests
     // ---------------------------------------------------------------------------------------
     // The startup warning: WarnIfAntiforgeryIsUnavailable
     // ---------------------------------------------------------------------------------------
+    // On .NET 11 the built-in CSRF protection makes the warning unnecessary, so these tests turn it off to
+    // cover the same thing on every framework. What happens with it on is covered in its own section below.
 
     [Theory]
     [InlineData("POST")]
@@ -494,7 +496,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_AntiforgeryWarning_IsLoggedUnderTheEndpointsExtensionsCategory()
     {
         var logs = new RecordingLoggerProvider();
-        await using var app = TestApps.CreateBuilder(loggerProvider: logs).Build();
+        await using var app = CreateBuilderWithoutCsrfProtection(logs).Build();
 
         app.PostMultiPart("multipart-warn-category/files", (IFormFile file) => Results.Ok());
 
@@ -508,7 +510,7 @@ public sealed class MultipartEndpointTests
     public async Task MultiPartHelpers_WarnOncePerAffectedRoute()
     {
         var logs = new RecordingLoggerProvider();
-        await using var app = TestApps.CreateBuilder(loggerProvider: logs).Build();
+        await using var app = CreateBuilderWithoutCsrfProtection(logs).Build();
 
         app.PostMultiPart("multipart-warn-many/alpha", (IFormFile file) => Results.Ok());
         app.PutMultiPart("multipart-warn-many/beta", (IFormCollection form) => Results.Ok());
@@ -531,7 +533,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_InsideAGroup_WarnsWithThePatternAsWrittenAtTheCallSite()
     {
         var logs = new RecordingLoggerProvider();
-        await using var app = TestApps.CreateBuilder(loggerProvider: logs).Build();
+        await using var app = CreateBuilderWithoutCsrfProtection(logs).Build();
 
         app.MapGroup("multipart-grouped-warning").PostMultiPart("documents", (IFormFile file) => Results.Ok());
 
@@ -692,7 +694,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_DoesNotConstructTheAntiforgeryServiceWhileProbingForIt()
     {
         var logs = new RecordingLoggerProvider();
-        var builder = TestApps.CreateBuilder(loggerProvider: logs);
+        var builder = CreateBuilderWithoutCsrfProtection(logs);
         builder.Services.AddSingleton<IAntiforgery>(static _ =>
             throw new InvalidOperationException("Antiforgery must not be constructed just to check whether it is registered."));
 
@@ -709,7 +711,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_WithoutIServiceProviderIsService_StillSeesARegisteredAntiforgeryService()
     {
         var logs = new RecordingLoggerProvider();
-        var builder = TestApps.CreateBuilder(loggerProvider: logs);
+        var builder = CreateBuilderWithoutCsrfProtection(logs);
         builder.Services.AddSingleton<IAntiforgery>(new MultipartStubAntiforgery());
 
         await using var app = builder.Build();
@@ -724,7 +726,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_WithoutIServiceProviderIsServiceAndWithoutAntiforgery_Warns()
     {
         var logs = new RecordingLoggerProvider();
-        await using var app = TestApps.CreateBuilder(loggerProvider: logs).Build();
+        await using var app = CreateBuilderWithoutCsrfProtection(logs).Build();
         var routes = new MultipartRouteBuilder(app, new MultipartFilteredServiceProvider(app.Services, typeof(IServiceProviderIsService)));
 
         routes.PostMultiPart("multipart-fallback/missing", (IFormFile file) => Results.Ok());
@@ -742,7 +744,7 @@ public sealed class MultipartEndpointTests
     public async Task PostMultiPart_WithoutALoggerFactory_SkipsTheWarningInsteadOfThrowing()
     {
         var logs = new RecordingLoggerProvider();
-        await using var app = TestApps.CreateBuilder(loggerProvider: logs).Build();
+        await using var app = CreateBuilderWithoutCsrfProtection(logs).Build();
         var routes = new MultipartRouteBuilder(app, new MultipartFilteredServiceProvider(app.Services, typeof(ILoggerFactory)));
 
         routes.PostMultiPart("multipart-nologger/silent", (IFormFile file) => Results.Ok());
@@ -754,6 +756,88 @@ public sealed class MultipartEndpointTests
         var warning = Assert.Single(EndpointWarnings(logs));
         Assert.Contains("multipart-nologger/control", warning.Message, StringComparison.Ordinal);
     }
+
+    // ---------------------------------------------------------------------------------------
+    // .NET 11's built-in CSRF protection
+    // ---------------------------------------------------------------------------------------
+
+#if NET11_0_OR_GREATER
+    // WebApplicationBuilder adds CSRF protection by itself on .NET 11, so an upload endpoint works without the
+    // antiforgery services. Predicting a 500 there would send people after a problem they don't have. The
+    // request has to go through as well: no warning is only right as long as there is no failure either.
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("PATCH")]
+    public async Task MultiPartHelpers_BuiltInCsrfProtection_AcceptUploadsWithoutAWarning(string httpMethod)
+    {
+        var logs = new RecordingLoggerProvider();
+        var builder = TestApps.CreateBuilder(loggerProvider: logs);
+        builder.WebHost.UseTestServer();
+        await using var app = builder.Build();
+        var pattern = $"multipart-csrf-builtin-{Slug(httpMethod)}/files";
+
+        MapMultiPart(app, httpMethod, pattern, (IFormFile file) => Results.Ok(file.FileName));
+
+        Assert.Empty(EndpointWarnings(logs));
+
+        var (status, body) = await SendUploadAsync(app, httpMethod, pattern, "report.txt", "content");
+
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains("report.txt", body, StringComparison.Ordinal);
+    }
+
+    // The other half of leaving the warning out: the endpoint really is protected. A browser sends these headers
+    // itself, and a page on another site can't change them.
+    [Theory]
+    [InlineData(false, HttpStatusCode.BadRequest)]
+    [InlineData(true, HttpStatusCode.OK)]
+    public async Task PostMultiPart_BuiltInCsrfProtection_RejectsACrossSiteUploadUnlessDisabled(bool disableAntiforgery, HttpStatusCode expected)
+    {
+        var builder = TestApps.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        await using var app = builder.Build();
+        var pattern = $"multipart-csrf-crosssite-{disableAntiforgery}/files";
+
+        app.PostMultiPart(pattern, (IFormFile file) => Results.Ok(file.FileName), disableAntiforgery: disableAntiforgery);
+        await app.StartAsync();
+
+        using var client = app.GetTestClient();
+        client.DefaultRequestHeaders.Add("Sec-Fetch-Site", "cross-site");
+        client.DefaultRequestHeaders.Add("Origin", "https://evil.example");
+        using var content = new MultipartFormDataContent { { new StringContent("content"), "file", "report.txt" } };
+        using var response = await client.PostAsync("/" + pattern, content);
+
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    // The framework reads "1" and "true" in any casing as on. Reading the setting differently would either bring
+    // back the false alarm or hide the one case on .NET 11 where the 500 is real.
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("True", true)]
+    [InlineData("1", true)]
+    [InlineData("false", false)]
+    [InlineData("0", false)]
+    [InlineData("", false)]
+    public async Task PostMultiPart_DisableCsrfProtectionSetting_WarnsExactlyWhenUploadsFail(string value, bool fails)
+    {
+        var logs = new RecordingLoggerProvider();
+        var builder = TestApps.CreateBuilder(loggerProvider: logs);
+        builder.WebHost.UseTestServer();
+        builder.Configuration["DisableCsrfProtection"] = value;
+        await using var app = builder.Build();
+        app.UsePhoenixExceptionHandling();
+
+        app.PostMultiPart("multipart-csrf-setting/files", (IFormFile file) => Results.Ok(file.FileName));
+
+        Assert.Equal(fails ? 1 : 0, EndpointWarnings(logs).Count);
+
+        var (status, _) = await SendUploadAsync(app, "POST", "multipart-csrf-setting/files", "report.txt", "content");
+
+        Assert.Equal(fails ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, status);
+    }
+#endif
 
     // ---------------------------------------------------------------------------------------
     // OpenAPI responses inherited from AddResponses
@@ -1136,7 +1220,7 @@ public sealed class MultipartEndpointTests
         bool registerAntiforgery = false)
     {
         var logs = new RecordingLoggerProvider();
-        var builder = TestApps.CreateBuilder(loggerProvider: logs);
+        var builder = CreateBuilderWithoutCsrfProtection(logs);
 
         if (registerAntiforgery)
             builder.Services.AddAntiforgery();
@@ -1170,6 +1254,17 @@ public sealed class MultipartEndpointTests
         using var response = await client.SendAsync(request);
 
         return (response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>
+    /// A builder whose app has no built-in CSRF protection, which .NET 11 adds by default. Earlier versions have
+    /// none and ignore the setting.
+    /// </summary>
+    private static WebApplicationBuilder CreateBuilderWithoutCsrfProtection(ILoggerProvider loggerProvider)
+    {
+        var builder = TestApps.CreateBuilder(loggerProvider: loggerProvider);
+        builder.Configuration["DisableCsrfProtection"] = "true";
+        return builder;
     }
 
     private static IReadOnlyList<LogEntry> EndpointWarnings(RecordingLoggerProvider logs)

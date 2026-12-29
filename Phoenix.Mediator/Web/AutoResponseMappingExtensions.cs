@@ -17,16 +17,23 @@ internal static class AutoResponseMappingExtensions
     /// - IResult => passthrough (allows handlers/pipelines to return Results.* directly)
     /// - ErrorResponse => uses ErrorResponse.HttpStatusCode, with the error body
     /// - otherwise => 200 OK (and body = value)
+    /// On .NET 11, a C# union is mapped as the case it holds.
     /// </summary>
     public static IResult ToApiResult(this object? value, EmptyResponseStatusCode emptyResponseStatusCode)
     {
-        return value switch
+#if NET11_0_OR_GREATER
+        var result = UnionResults.GetHeldValue(value);
+#else
+        var result = value;
+#endif
+        return result switch
         {
             null => CreateEmptyResponseResult(emptyResponseStatusCode),
-            IResult result => result,
+            IResult httpResult => httpResult,
             // Same body shape as the exception-handling middleware, trace id included.
             ErrorResponse errors => new ErrorResponseResult(errors),
-            // Always return JSON so Swagger/clients consistently get the documented content-type/schema.
+            // Always return JSON so Swagger/clients consistently get the documented content-type/schema. A union is
+            // written as the union, not as the case it holds, so a JSON converter on the union applies.
             _ => Results.Json(value)
         };
     }
