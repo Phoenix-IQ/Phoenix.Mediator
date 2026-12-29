@@ -1,9 +1,7 @@
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
-#if NET9_0_OR_GREATER
 using System.Text.Json.Schema;
-#endif
 using System.Text.Json.Serialization.Metadata;
 using FluentValidation;
 using Microsoft.AspNetCore.Authorization;
@@ -379,13 +377,11 @@ public sealed class MediatorRegressionTests
 
         Assert.Equal(0, request.Id);
         Assert.Equal("x", request.Name);
-#if NET9_0_OR_GREATER
-        // Microsoft.AspNetCore.OpenApi (9+) builds request body schemas from these same serializer options.
+        // Microsoft.AspNetCore.OpenApi builds request body schemas from these same serializer options.
         var schemaProperties = JsonSchemaExporter.GetJsonSchemaAsNode(serializerOptions, requestType)["properties"]!
             .AsObject()
             .Select(static property => property.Key);
         Assert.Equal(new[] { "name" }, schemaProperties);
-#endif
     }
 
     [Fact]

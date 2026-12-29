@@ -49,9 +49,10 @@ dotnet add package Phoenix.Mediator.All
 
 ## Target frameworks
 
-- `net8.0`
-- `net9.0`
 - `net10.0`
+- `net11.0`
+
+Apps on .NET 8 or .NET 9, both out of support, stay on 3.0.3.
 
 ## Quick start
 
@@ -214,8 +215,8 @@ Only endpoints mapped by the time `MapEndpoints` returns are checked. If you map
 ## Sending requests
 
 In endpoints, return what `Send` returns, as the quick start's `GreetingEndpoints` does. The
-[endpoint helpers](#endpoint-helpers) (`Get`, `Post`, `Put`, `Patch`, `Delete` and the `...MultiPart` ones) turn it
-into the response (see [Response and error behavior](#response-and-error-behavior)).
+[endpoint helpers](#endpoint-helpers) (`Get`, `Post`, `Put`, `Patch`, `Delete`, `Query` and the `...MultiPart` ones)
+turn it into the response (see [Response and error behavior](#response-and-error-behavior)).
 
 Everywhere else (services, background jobs, tests), `Send` gives you the handler's response itself:
 
@@ -245,6 +246,8 @@ the middleware by default; if you set `UseExceptionHandling = false`, call `app.
 - `IRequest` (no response), or a handler returning `null`: returns configured empty response status on success
   (`204 No Content` by default, or `200 OK`)
 - A handler returning an `ErrorResponse`: its status, with the error body below
+- On .NET 11, a handler returning a C# union: whatever the case it holds gives (see
+  [Returning an error as a value](#returning-an-error-as-a-value))
 - A handler or endpoint returning an `IResult`: that result, untouched
 
 Only the helpers map results: an endpoint mapped with ASP.NET Core's own `MapGet`/`MapPost` answers the way ASP.NET Core
@@ -285,6 +288,34 @@ Error body shape (the `traceId` correlates the response with your logs/Sentry):
   "traceId": "0af7651916cd43dd8448eb211c80319c"
 }
 ```
+
+### Returning an error as a value
+
+On .NET 11, a handler can return an expected error instead of throwing it, with a C# union as the response type:
+
+```csharp
+public union PlaceOrderResult(OrderDto, ErrorResponse);
+
+public sealed record PlaceOrderCommand(int ProductId, int Quantity) : IRequest<PlaceOrderResult>;
+
+public sealed class PlaceOrderCommandHandler(IStock stock) : IRequestHandler<PlaceOrderCommand, PlaceOrderResult>
+{
+    public async Task<PlaceOrderResult> Handle(PlaceOrderCommand request, CancellationToken cancellationToken)
+    {
+        if (!await stock.TryReserveAsync(request.ProductId, request.Quantity, cancellationToken))
+            return new ErrorResponse(HttpStatusCode.Conflict, ["Not enough stock."]);
+
+        return new OrderDto(/* ... */);
+    }
+}
+```
+
+The endpoint is the usual one, and answers with the case the handler returned: `200` with the `OrderDto`, or `409` with
+the error body above. A case that is an `IResult` is returned untouched, and a union that holds nothing is an empty
+response.
+
+The OpenAPI `200` describes only the success cases. Declare the statuses your errors use, other than the `400` and `500`
+that are always there: `.Produces<ErrorsResponse>(StatusCodes.Status409Conflict)`.
 
 ### Mapping your own exceptions
 
@@ -346,12 +377,25 @@ the route, the status, the exception type and the messages. Change the level wit
 ## Endpoint helpers
 
 `Phoenix.Mediator.Web.EndpointsExtensions` adds helpers for:
-- `Get`, `Post`, `Put`, `Delete`, `Patch`
+- `Get`, `Post`, `Put`, `Delete`, `Patch`, `Query`
 - `PostMultiPart`, `PutMultiPart`, `PatchMultiPart`
 
 These helpers:
 - Add default OpenAPI responses (`401`, `403`, `400`, `500`)
 - Infer success response metadata from request type (`IRequest<T>` => `200`, `IRequest` => configured empty response status)
+
+These are defaults: chain `.Produces<T>(statusCode)` after a helper to document something else for that status.
+
+`Query` maps the HTTP `QUERY` method: a read, like `GET`, for a search whose filter is too large or too nested for the
+query string. The request is bound from the JSON body, as with `Post`:
+
+```csharp
+group.Query("search", (ISender sender, SearchOrdersQuery query, CancellationToken ct) => sender.Send(query, ct));
+```
+
+The method is new, so check that what sits between your clients and the API lets it through: proxies, gateways, and the
+CORS policy when a browser calls from another origin (`WithMethods("QUERY")`). On .NET 10 these endpoints work but
+are missing from the OpenAPI document; ASP.NET Core documents them from .NET 11.
 
 ## File uploads (multipart)
 
@@ -366,8 +410,13 @@ group.PostMultiPart("documents", async (ISender sender, [FromForm] UploadDocumen
 
 Two things decide whether these endpoints work, and neither is specific to this package:
 
-**Antiforgery.** ASP.NET Core requires an antiforgery token for *any* endpoint whose delegate binds form data
-(`IFormFile`, `IFormFileCollection`, `IFormCollection`, `[FromForm]`). Pick one:
+**Antiforgery.** ASP.NET Core protects *any* endpoint whose delegate binds form data (`IFormFile`,
+`IFormFileCollection`, `IFormCollection`, `[FromForm]`) against cross-site requests. On .NET 11 that works without any
+setup: it rejects uploads a browser sends from another origin with a `400`, and accepts the rest, clients that aren't
+browsers included. A frontend on another origin, a sibling subdomain included, is rejected too, unless the CORS policy
+allows that origin with `AllowCredentials()`; an API with bearer tokens passes `disableAntiforgery: true` instead. Before
+.NET 11, or with `DisableCsrfProtection` set to `true` in the configuration, these endpoints need an antiforgery token,
+so pick one:
 
 - **APIs authenticated with bearer tokens** (no cookies): pass `disableAntiforgery: true`. Cookies are what CSRF
   abuses, so there is nothing to protect here.
@@ -419,7 +468,7 @@ Two limits to keep in mind:
 - **Only the JSON body is filtered.** A request bound from a form (`[FromForm]`, the multipart helpers) still reads
   those members from the form fields, so a caller can post `Id=999` to `/students/5`. In form endpoints, assign the
   route value after binding, or read it from the route parameter instead of the command.
-- **OpenAPI support depends on the generator.** `Microsoft.AspNetCore.OpenApi` (.NET 9+) builds schemas from the same
+- **OpenAPI support depends on the generator.** `Microsoft.AspNetCore.OpenApi` builds schemas from the same
   JSON contract and leaves these members out. Swashbuckle builds schemas by reflection and still shows them; add a
   schema filter there if the published schema matters.
 
@@ -634,6 +683,25 @@ Notes:
 - Minimum levels set in `configureSinks` are applied after the section, so they take precedence.
 
 ## Upgrading
+
+### 4.0.0
+
+- **.NET 8 and .NET 9 are no longer supported.** Both reached end of support on 2026-11-10, so the packages now target
+  `net10.0` and `net11.0`. An app still on .NET 8 or 9 stays on 3.0.3. No API was removed or changed: an app on .NET 10
+  only has to update the version.
+- **.NET 11 is supported:** the packages now include a `net11.0` build. An app on .NET 11 that uses an older version gets
+  the `net10.0` build, without the .NET 11 changes below.
+- **New `Query` helper** for the HTTP `QUERY` method, a search with its filter in the body. See
+  [Endpoint helpers](#endpoint-helpers).
+- **On .NET 11, a handler can return a C# union**, such as `union PlaceOrderResult(OrderDto, ErrorResponse)`, and the
+  response is the case it holds. An `ErrorResponse` in a union used to be answered with a `200`. See
+  [Returning an error as a value](#returning-an-error-as-a-value).
+- **On .NET 11, a response you declare still replaces the helper's default.** .NET 11 documents every response declared
+  for a status where earlier versions kept only the last, so `.Produces<T>(400)` after a helper would have been
+  documented as `anyOf` your type and `ErrorsResponse`. Several responses you declare for one status are all documented.
+- **On .NET 11, the multipart helpers no longer warn that uploads will fail without antiforgery services.** They work
+  there: ASP.NET Core 11 protects them by itself. The warning is still logged when `DisableCsrfProtection` is on. See
+  [File uploads](#file-uploads-multipart).
 
 ### 3.0.3
 

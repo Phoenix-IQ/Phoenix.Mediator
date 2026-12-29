@@ -3,7 +3,7 @@
   <!-- Every project in the repository, the test project included: System.Text.Json and ASP.NET Core behave
        differently across these, so the tests must run on exactly the TFMs that ship. -->
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
@@ -18,7 +18,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
 
-    <!-- Deterministic builds + SourceLink. SourceLink ships inside the .NET 8+ SDK, so no package reference is needed. -->
+    <!-- Deterministic builds + SourceLink. SourceLink ships inside the .NET SDK, so no package reference is needed. -->
     <Deterministic>true</Deterministic>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>

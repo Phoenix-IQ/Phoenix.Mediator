@@ -24,11 +24,7 @@ internal sealed class RequestBodyJsonOptionsSetup : IPostConfigureOptions<JsonOp
         if (serializerOptions.IsReadOnly || serializerOptions.TypeInfoResolver is null)
             return;
 
-        // Wrap a copy of the chain. Once something adds to TypeInfoResolverChain (AddProblemDetails() does),
-        // TypeInfoResolver returns that live chain, and on .NET 8/9 the setter refills the same chain with the
-        // wrapper, so wrapping the live chain makes the wrapper call itself until the stack overflows.
-        var resolver = JsonTypeInfoResolver.Combine([.. serializerOptions.TypeInfoResolverChain]);
-        serializerOptions.TypeInfoResolver = new NonBodyMemberResolver(resolver);
+        serializerOptions.TypeInfoResolver = new NonBodyMemberResolver(serializerOptions.TypeInfoResolver);
     }
 
     private sealed class NonBodyMemberResolver(IJsonTypeInfoResolver inner) : IJsonTypeInfoResolver
@@ -76,7 +72,6 @@ internal sealed class RequestBodyJsonOptionsSetup : IPostConfigureOptions<JsonOp
         property.Get = null;
         property.Set = null;
         property.IsRequired = false;
-#if NET9_0_OR_GREATER
         // The discarding converter below hands back default, i.e. null for a reference type. With
         // RespectNullableAnnotations that would be rejected for a non-nullable member ("the constructor
         // parameter 'Slug' doesn't allow null values"), turning a member the client shouldn't have sent
@@ -84,7 +79,6 @@ internal sealed class RequestBodyJsonOptionsSetup : IPostConfigureOptions<JsonOp
         // can hold null accept this; for the rest (int, Guid, ...) default is never null anyway.
         if (!property.PropertyType.IsValueType || Nullable.GetUnderlyingType(property.PropertyType) is not null)
             property.IsSetNullable = true;
-#endif
         // A constructor parameter still reads its matching JSON value when the property has no setter; discard it.
         property.CustomConverter = (JsonConverter)Activator.CreateInstance(
             typeof(DiscardValueConverter<>).MakeGenericType(property.PropertyType))!;

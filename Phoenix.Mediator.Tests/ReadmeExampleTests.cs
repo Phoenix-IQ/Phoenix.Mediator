@@ -1174,6 +1174,33 @@ public sealed class ReadmeExampleTests
         Assert.Contains(middlewareLogs, static entry => entry.Level == LogLevel.Error && entry.Exception is InvalidOperationException);
     }
 
+#if NET11_0_OR_GREATER
+    // README "Returning an error as a value": the endpoint is the usual one, and the case decides the response.
+    [Theory]
+    [InlineData(1, HttpStatusCode.OK, """{"id":42}""")]
+    [InlineData(6, HttpStatusCode.Conflict, "Not enough stock.")]
+    public async Task UnionResult_AnswersAsTheCaseTheHandlerReturned(int quantity, HttpStatusCode expectedStatus, string expectedInBody)
+    {
+        var builder = CreateReadmeBuilder(useTestServer: true);
+        await using var app = builder.Build();
+
+        app.MapGroup("readme-union").Post("orders", (ISender sender, ReadmePlaceOrderCommand command, CancellationToken ct) =>
+                sender.Send(command, ct))
+            .Produces<ErrorsResponse>(StatusCodes.Status409Conflict);
+
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        using var response = await client.PostAsync("readme-union/orders", JsonContent($$"""{"quantity":{{quantity}}}"""));
+
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.Contains(expectedInBody, await response.Content.ReadAsStringAsync());
+        Assert.Contains(
+            app.Endpoint("readme-union/orders").Metadata.OfType<IProducesResponseTypeMetadata>(),
+            static metadata => metadata.StatusCode == StatusCodes.Status200OK && metadata.Type == typeof(ReadmeOrderDto));
+    }
+#endif
+
     // ---------------------------------------------------------------------------------------------
     // README "Endpoint helpers"
     // ---------------------------------------------------------------------------------------------
@@ -1185,6 +1212,7 @@ public sealed class ReadmeExampleTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task EndpointHelpers_AddTheDocumentedDefaultResponses(string verb)
     {
         await using var app = CreateReadmeApp();
@@ -1231,8 +1259,8 @@ public sealed class ReadmeExampleTests
         Assert.Single(responses, metadata => metadata.StatusCode == StatusCodes.Status200OK
             && metadata.Type == typeof(SingleResponse<string>));
 
-        // The framework infers a 200 of its own from the delegate's Task<SingleResponse<string>> (and, on .NET 9, a
-        // schema-less one from a Task<IResult>). AddResponses drops it next to the declared one, on every framework.
+        // The framework infers a 200 of its own from the delegate's Task<SingleResponse<string>>. AddResponses
+        // drops it next to the declared one.
         Assert.Equal(1, responses.Count(metadata => metadata.StatusCode == StatusCodes.Status200OK));
     }
 
@@ -1286,6 +1314,7 @@ public sealed class ReadmeExampleTests
     [InlineData("PUT")]
     [InlineData("DELETE")]
     [InlineData("PATCH")]
+    [InlineData("QUERY")]
     public async Task EndpointHelpers_MapTheirOwnHttpMethod(string verb)
     {
         await using var app = CreateReadmeApp();
@@ -1295,6 +1324,31 @@ public sealed class ReadmeExampleTests
         var methods = app.Endpoint("readme-verbs/x").Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods;
 
         Assert.Equal(new[] { verb }, methods?.ToArray());
+    }
+
+    // "Query maps the HTTP QUERY method: ... the request is bound from the JSON body, as with Post."
+    [Fact]
+    public async Task Query_BindsTheRequestFromTheJsonBody()
+    {
+        var builder = CreateReadmeBuilder(useTestServer: true);
+        await using var app = builder.Build();
+
+        app.MapGroup("readme-orders").Query("search", (ISender sender, ReadmeSearchOrdersQuery query, CancellationToken ct) =>
+            sender.Send(query, ct));
+
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        using var request = new HttpRequestMessage(HttpMethod.Query, "readme-orders/search")
+        {
+            Content = JsonContent("""{"customerIds":[3,4],"pageNum":2,"pageSize":10}""")
+        };
+
+        using var response = await client.SendAsync(request);
+        var body = JsonBody(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["customer 3, page 2", "customer 4, page 2"], body.GetProperty("data").EnumerateArray().Select(static item => item.GetString()));
+        Assert.Equal(10, body.GetProperty("pageSize").GetInt32());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1417,7 +1471,7 @@ public sealed class ReadmeExampleTests
     {
         var logs = new RecordingLoggerProvider();
         var builder = CreateReadmeBuilder(loggerProvider: logs);
-        RemoveAntiforgeryServices(builder.Services);
+        RemoveAntiforgery(builder);
         await using var app = builder.Build();
 
         app.MapGroup("readme-uploads").PostMultiPart("unprotected",
@@ -1434,7 +1488,7 @@ public sealed class ReadmeExampleTests
     {
         var logs = new RecordingLoggerProvider();
         var builder = CreateReadmeBuilder(loggerProvider: logs);
-        RemoveAntiforgeryServices(builder.Services);
+        RemoveAntiforgery(builder);
         await using var app = builder.Build();
 
         app.MapGroup("readme-uploads").PostMultiPart("documents",
@@ -1451,7 +1505,7 @@ public sealed class ReadmeExampleTests
     {
         var logs = new RecordingLoggerProvider();
         var builder = CreateReadmeBuilder(loggerProvider: logs);
-        RemoveAntiforgeryServices(builder.Services);
+        RemoveAntiforgery(builder);
         await using var app = builder.Build();
 
         app.MapGroup("readme-uploads").PostMultiPart("manual", async (HttpRequest request) =>
@@ -2377,13 +2431,15 @@ public sealed class ReadmeExampleTests
     }
 
     /// <summary>
-    /// Drops the antiforgery services so the "no antiforgery services are registered" branch is reached
-    /// whether or not the host happens to register them by default on this framework version.
+    /// Drops the antiforgery services, and .NET 11's built-in CSRF protection, so the "no antiforgery services are
+    /// registered" branch is reached whatever the host adds by default on this framework version.
     /// </summary>
-    private static void RemoveAntiforgeryServices(IServiceCollection services)
+    private static void RemoveAntiforgery(WebApplicationBuilder builder)
     {
-        foreach (var descriptor in services.Where(static d => d.ServiceType == typeof(IAntiforgery)).ToArray())
-            services.Remove(descriptor);
+        foreach (var descriptor in builder.Services.Where(static d => d.ServiceType == typeof(IAntiforgery)).ToArray())
+            builder.Services.Remove(descriptor);
+
+        builder.Configuration["DisableCsrfProtection"] = "true";
     }
 
     private static IReadOnlyList<IAuthorizeData> AuthorizeData(WebApplication app, string routeSuffix)
@@ -2408,6 +2464,7 @@ public sealed class ReadmeExampleTests
             "PUT" => builder.Put(pattern, handler),
             "DELETE" => builder.Delete(pattern, handler),
             "PATCH" => builder.Patch(pattern, handler),
+            "QUERY" => builder.Query(pattern, handler),
             _ => throw new ArgumentOutOfRangeException(nameof(verb), verb, "Unsupported verb.")
         };
     }
@@ -2675,6 +2732,39 @@ public sealed class ReadmeUpdateStudentCommandHandler : IRequestHandler<ReadmeUp
         return Task.FromResult(new SingleResponse<int>(request.Id));
     }
 }
+
+/// <summary>README "Endpoint helpers": a search whose filter comes in the body of a <c>QUERY</c> request.</summary>
+public sealed record ReadmeSearchOrdersQuery(int[] CustomerIds, int PageNum, int PageSize, string? Query) : IPagedRequest<string>;
+
+public sealed class ReadmeSearchOrdersQueryHandler : IRequestHandler<ReadmeSearchOrdersQuery, MultiResponse<string>>
+{
+    public Task<MultiResponse<string>> Handle(ReadmeSearchOrdersQuery request, CancellationToken cancellationToken)
+    {
+        var rows = request.CustomerIds.Select(id => $"customer {id}, page {request.PageNum}").ToArray();
+        return Task.FromResult(new MultiResponse<string>(rows, rows.Length, request.PageSize));
+    }
+}
+
+#if NET11_0_OR_GREATER
+/// <summary>README "Returning an error as a value".</summary>
+public sealed record ReadmeOrderDto(int Id);
+
+public union ReadmePlaceOrderResult(ReadmeOrderDto, ErrorResponse);
+
+public sealed record ReadmePlaceOrderCommand(int Quantity) : IRequest<ReadmePlaceOrderResult>;
+
+public sealed class ReadmePlaceOrderCommandHandler : IRequestHandler<ReadmePlaceOrderCommand, ReadmePlaceOrderResult>
+{
+    public async Task<ReadmePlaceOrderResult> Handle(ReadmePlaceOrderCommand request, CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        if (request.Quantity > 5)
+            return new ErrorResponse(HttpStatusCode.Conflict, ["Not enough stock."]);
+
+        return new ReadmeOrderDto(42);
+    }
+}
+#endif
 
 /// <summary>README: "Positional records work the same way."</summary>
 public record ReadmeUpdateStudentPositionalCommand([FromRoute] int Id, string? Name) : IRequest<SingleResponse<int>>;

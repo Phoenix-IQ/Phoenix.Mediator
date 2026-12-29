@@ -1,9 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
-#if NET9_0_OR_GREATER
 using System.Text.Json.Schema;
-#endif
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -919,7 +917,6 @@ public sealed class BindingRouteHttpTests
         Assert.Equal(0, recorder.Last<BindingRequiredMemberRequest>().Id);
     }
 
-#if NET9_0_OR_GREATER
     // An init-only property has its setter removed, so System.Text.Json skips the member itself and never
     // produces a value to null-check: the interesting part here is only that turning the option on does
     // not break the common shape. The constructor-parameter case below is the one the fix exists for.
@@ -1027,7 +1024,6 @@ public sealed class BindingRouteHttpTests
             ?? Array.Empty<string>();
         Assert.DoesNotContain("id", required);
     }
-#endif
 
     // ---------------------------------------------------------------------------------------------
     // [AsParameters] - the README's alternative, where ASP.NET Core binds every member itself
@@ -1178,9 +1174,8 @@ public sealed class BindingRouteHttpTests
     // ---------------------------------------------------------------------------------------------
 
     // AddProblemDetails() inserts into TypeInfoResolverChain, which makes TypeInfoResolver return the
-    // options' own live chain. Wrapping that chain in place makes the wrapper call itself until the
-    // stack overflows, so this round trip working at all is the regression being guarded - and the
-    // endpoint deliberately assigns nothing, so the exclusion is still being proved alongside it.
+    // options' own live chain: the wrapper must neither call itself through it nor lose the exclusion.
+    // The endpoint deliberately assigns nothing, so the exclusion is what the assertion sees.
     [Fact]
     public async Task Post_WhenTheAppCallsAddProblemDetails_StillExcludesTheRouteMemberAndServesTheRequest()
     {
