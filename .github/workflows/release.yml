@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # Lets nuget.org verify which workflow is publishing, so no API key is stored.
 
 jobs:
   publish:
@@ -47,9 +48,17 @@ jobs:
           /p:ContinuousIntegrationBuild=true
           /p:PackageVersion=${{ steps.version.outputs.version }}
 
+      # Trusted Publishing: the policy on nuget.org names this repository and this file, so renaming release.yml means
+      # updating the policy too. The key it returns lasts an hour, so ask for it right before the push.
+      - name: Log in to NuGet
+        id: nuget
+        uses: NuGet/login@v1
+        with:
+          user: PhoenixCompany
+
       - name: Publish to NuGet
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
         run: |
           dotnet nuget push "artifacts/*.nupkg" --api-key "$NUGET_API_KEY" --source "https://api.nuget.org/v3/index.json" --skip-duplicate
           dotnet nuget push "artifacts/*.snupkg" --api-key "$NUGET_API_KEY" --source "https://api.nuget.org/v3/index.json" --skip-duplicate
